@@ -1,0 +1,221 @@
+diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/__init__.py claude-subscription-directsdk/__init__.py
+--- orig-0.5.2/__init__.py	2026-12-11 03:19:20
++++ claude-subscription-directsdk/__init__.py	2026-12-11 03:19:35
+@@ -9,7 +9,7 @@
+ 
+ # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
+ try:
+-    from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
++    from .model_catalog import ALIASES, CONTEXT_WINDOWS, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+     from .directsdk_setup import INSTALL_HINT, _resolve
+     from .extra_usage import usage_percent as _percent
+     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
+@@ -18,7 +18,7 @@
+     from . import directsdk_setup as _directsdk_setup
+     from . import login_pool as _login_pool
+ except ImportError:
+-    from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
++    from model_catalog import ALIASES, CONTEXT_WINDOWS, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+     from directsdk_setup import INSTALL_HINT, _resolve
+     from extra_usage import usage_percent as _percent
+     import directsdk as _directsdk
+@@ -133,6 +133,22 @@
+ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
+     model_metadata = MODEL_METADATA
+ 
++    # Hermes merges the pinned fallback list back into the live picker, so the `allowed_models`
++    # setting must narrow it too. Read per access: the setting is per profile and can change live.
++    @property
++    def fallback_models(self):
++        rows = self.__dict__.get('_all_fallback_models')
++        try:
++            from .directsdk_setup import filter_allowed
++        except ImportError:
++            from directsdk_setup import filter_allowed
++        narrowed = filter_allowed(list(rows)) if rows else rows
++        return tuple(narrowed) if narrowed else rows
++
++    @fallback_models.setter
++    def fallback_models(self, value):
++        self.__dict__['_all_fallback_models'] = value
++
+     def get_model_context_length(self, model):
+         route = native_model(model)
+         pinned = self.model_metadata.get(route, {}).get('context_window')
+@@ -258,10 +274,15 @@
+     process_command=_process_command,
+     process_args=(),
+     process_command_env_vars=('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND',),
+-    default_aux_model='claude-sonnet-5[1m]',
++    default_aux_model='claude-sonnet-5-5[1m]',
+     # Access-gated models (Mythos) stay out: an account sees one only when its own picker offers it.
+     fallback_models=PICKER_ROUTES,
+-    model_aliases={alias: native_model(alias) for alias in ALIASES},
++    # Each pinned id is also an alias of its own route, so `/model claude-opus-5` names Opus 5 even
++    # when `allowed_models` narrows the fallback list Hermes prefix-matches against.
++    # Fable 5 is a real model the table does not pin; without its own alias it prefix-matches Fable 5.2.
++    model_aliases={'claude-fable-5': 'claude-fable-5',
++                   **{canonical: native_model(canonical) for canonical in CONTEXT_WINDOWS},
++                   **{alias: native_model(alias) for alias in ALIASES}},
+     # A dataclass field (Hermes >= 0.21.4), so a method on the subclass would be shadowed by its None default.
+     classify_api_error=classify_api_error,
+ )
+diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/directsdk_setup.py claude-subscription-directsdk/directsdk_setup.py
+--- orig-0.5.2/directsdk_setup.py	2026-12-11 03:19:20
++++ claude-subscription-directsdk/directsdk_setup.py	2026-12-11 03:19:20
+@@ -281,6 +281,39 @@
+     return MAX_CONCURRENT_DEFAULT
+ 
+ 
++ALLOWED_MODELS_SETTING = "allowed_models"
++
++
++def allowed_routes():
++    """The active profile's ``allowed_models`` setting as a set of Hermes route ids, or ``None`` (no limit).
++
++    Each entry may be an alias (``opus``), a canonical id (``claude-opus-5-5``) or a route id
++    (``claude-opus-5-5[1m]``); all resolve through ``native_model`` to the route the picker lists.
++    """
++    value = _setting(ALLOWED_MODELS_SETTING)
++    if isinstance(value, str):
++        value = [part for part in value.replace(",", " ").split()]
++    if not isinstance(value, (list, tuple)):
++        return None
++    routes = set()
++    for item in value:
++        if not isinstance(item, str) or not item.strip():
++            continue
++        try:
++            routes.add(native_model(item.strip()))
++        except ValueError:
++            continue
++    return routes or None
++
++
++def filter_allowed(rows):
++    """Keep only the picker rows (dicts with ``id``, or plain ids) the ``allowed_models`` setting names."""
++    allowed = allowed_routes()
++    if allowed is None or rows is None:
++        return rows
++    return [row for row in rows if (row["id"] if isinstance(row, dict) else row) in allowed]
++
++
+ def apply_config_dir(env):
+     """Select the active profile's Claude config directory on a child env, in place. A directory that is Claude
+     Code's own default (``~/.claude`` under the child's home) is not exported: with ``CLAUDE_CONFIG_DIR`` set,
+@@ -847,7 +880,7 @@
+         routes[route] = {"id": route, "label": _catalog_label(canonical),
+                          "note": credit_note if canonical in credit_billed_on_plan else "",
+                          "upstream_requests": upstream}
+-    return list(routes.values())
++    return filter_allowed(list(routes.values())) or None
+ 
+ 
+ def fetch_usage(command=None, env=None, timeout=8, login=None):
+diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/plugin.yaml claude-subscription-directsdk/plugin.yaml
+--- orig-0.5.2/plugin.yaml	2026-12-11 03:19:20
++++ claude-subscription-directsdk/plugin.yaml	2026-12-11 03:19:35
+@@ -25,6 +25,11 @@
+     default: ""
+     label: Claude login config directory
+     description: Select this profile's logged-in Claude config directory, overriding process environment directories.
++  allowed_models:
++    type: list
++    default: []
++    label: Allowed models
++    description: Limit the model picker to these models (aliases like opus, or ids like claude-opus-5-5). Empty lists every model.
+   isolate_profile_logins:
+     type: bool
+     default: false
+diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/tests/test_directsdk_allowed_models.py claude-subscription-directsdk/tests/test_directsdk_allowed_models.py
+--- orig-0.5.2/tests/test_directsdk_allowed_models.py	1970-01-01 08:00:00
++++ claude-subscription-directsdk/tests/test_directsdk_allowed_models.py	2026-12-11 03:19:35
+@@ -0,0 +1,76 @@
++"""`allowed_models` narrows the picker: the live list and the pinned fallback Hermes merges back in."""
++import json
++
++import pytest
++
++from conftest import PLUGIN_NAME
++
++SETTING = "allowed_models"
++ALLOWED = ["fable", "opus", "sonnet", "haiku"]
++ROUTES = {"claude-fable-5-2[1m]", "claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]", "claude-haiku-5-5[1m]"}
++
++
++def _set_allowed(value):
++    from hermes_cli.config import get_config_path
++    get_config_path().write_text(
++        "plugins:\n  enabled: []\n  entries:\n    %s:\n      settings:\n        %s: %s\n"
++        % (PLUGIN_NAME, SETTING, json.dumps(value)), encoding="utf-8")
++
++
++def test_aliases_ids_and_routes_resolve_to_picker_routes(profile):
++    import directsdk_setup
++    _set_allowed(["fable", "claude-opus-5-5", "claude-sonnet-5-5[1m]", "haiku"])
++    assert directsdk_setup.allowed_routes() == ROUTES
++
++
++@pytest.mark.parametrize("value", [None, [], "", 42, [""]])
++def test_unset_or_invalid_setting_lists_every_model(profile, value):
++    import directsdk_setup
++    if value is not None:
++        _set_allowed(value)
++    assert directsdk_setup.allowed_routes() is None
++    rows = [{"id": "claude-opus-5[1m]"}, {"id": "claude-opus-5-5[1m]"}]
++    assert directsdk_setup.filter_allowed(rows) == rows
++
++
++def test_string_setting_is_split(profile):
++    import directsdk_setup
++    _set_allowed("opus, sonnet")
++    assert directsdk_setup.allowed_routes() == {"claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]"}
++
++
++def test_fallback_models_follow_the_setting_live(profile):
++    full = tuple(profile.fallback_models)
++    assert len(full) > len(ROUTES)
++    _set_allowed(ALLOWED)
++    narrowed = profile.fallback_models
++    assert set(narrowed) == ROUTES
++    assert list(narrowed) == [route for route in full if route in ROUTES], "pinned order is kept"
++    _set_allowed([])
++    assert tuple(profile.fallback_models) == full
++
++
++def test_setting_that_matches_nothing_keeps_the_full_fallback(profile):
++    full = tuple(profile.fallback_models)
++    _set_allowed(["claude-unknown-9"])
++    assert tuple(profile.fallback_models) == full
++
++
++def test_explicit_ids_keep_their_own_route_under_the_setting(profile):
++    """A narrowed fallback must not turn `claude-opus-5` into the only Opus left (Opus 5.5)."""
++    from hermes_cli.model_switch import _external_process_catalog, _external_process_match
++    _set_allowed(ALLOWED)
++    catalog, aliases = _external_process_catalog(PLUGIN_NAME)
++    assert _external_process_match(catalog, aliases, "claude-opus-5", provider=PLUGIN_NAME) == "claude-opus-5[1m]"
++    assert _external_process_match(catalog, aliases, "claude-sonnet-5", provider=PLUGIN_NAME) == "claude-sonnet-5[1m]"
++    assert _external_process_match(catalog, aliases, "opus", provider=PLUGIN_NAME) == "claude-opus-5-5[1m]"
++    assert _external_process_match(catalog, aliases, "claude-fable-5", provider=PLUGIN_NAME) == "claude-fable-5"
++
++
++def test_picker_merge_lists_only_allowed_models(profile, monkeypatch):
++    from hermes_cli.models import merge_profile_catalog
++    _set_allowed(ALLOWED)
++    live = ["claude-sonnet-5-5[1m]", "claude-opus-5-5[1m]"]
++    rows = merge_profile_catalog(PLUGIN_NAME, profile, live)
++    assert set(rows) == ROUTES
++    assert set(merge_profile_catalog(PLUGIN_NAME, profile, None)) == ROUTES
+diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/tests/test_directsdk_models.py claude-subscription-directsdk/tests/test_directsdk_models.py
+--- orig-0.5.2/tests/test_directsdk_models.py	2026-12-11 03:19:20
++++ claude-subscription-directsdk/tests/test_directsdk_models.py	2026-12-11 03:19:20
+@@ -29,7 +29,7 @@
+ def test_catalog_windows_match_explicit_native_routes(profile):
+     from agent.model_metadata import get_model_context_length
+     assert set(profile.fallback_models) == set(EXPECTED)
+-    assert profile.default_aux_model == 'claude-sonnet-5[1m]'
++    assert profile.default_aux_model == 'claude-sonnet-5-5[1m]'
+     for model, window in {**EXPECTED, **GATED}.items():
+         assert profile.get_model_context_length(model) == window
+         assert get_model_context_length(model, provider=profile.name) == window
