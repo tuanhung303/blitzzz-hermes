@@ -1,6 +1,6 @@
 diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/__init__.py claude-subscription-directsdk/__init__.py
---- orig-0.5.2/__init__.py	2026-12-11 03:19:20
-+++ claude-subscription-directsdk/__init__.py	2026-12-11 03:19:35
+--- orig-0.5.2/__init__.py	2026-12-11 03:35:21
++++ claude-subscription-directsdk/__init__.py	2026-12-11 03:21:04
 @@ -9,7 +9,7 @@
  
  # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
@@ -61,8 +61,8 @@ diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/__init__.py claude-subscrip
      classify_api_error=classify_api_error,
  )
 diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/directsdk_setup.py claude-subscription-directsdk/directsdk_setup.py
---- orig-0.5.2/directsdk_setup.py	2026-12-11 03:19:20
-+++ claude-subscription-directsdk/directsdk_setup.py	2026-12-11 03:19:20
+--- orig-0.5.2/directsdk_setup.py	2026-12-11 03:35:21
++++ claude-subscription-directsdk/directsdk_setup.py	2026-12-11 03:35:44
 @@ -281,6 +281,39 @@
      return MAX_CONCURRENT_DEFAULT
  
@@ -113,8 +113,8 @@ diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/directsdk_setup.py claude-s
  
  def fetch_usage(command=None, env=None, timeout=8, login=None):
 diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/plugin.yaml claude-subscription-directsdk/plugin.yaml
---- orig-0.5.2/plugin.yaml	2026-12-11 03:19:20
-+++ claude-subscription-directsdk/plugin.yaml	2026-12-11 03:19:35
+--- orig-0.5.2/plugin.yaml	2026-12-11 03:35:21
++++ claude-subscription-directsdk/plugin.yaml	2026-12-11 03:21:04
 @@ -25,6 +25,11 @@
      default: ""
      label: Claude login config directory
@@ -129,8 +129,8 @@ diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/plugin.yaml claude-subscrip
      default: false
 diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/tests/test_directsdk_allowed_models.py claude-subscription-directsdk/tests/test_directsdk_allowed_models.py
 --- orig-0.5.2/tests/test_directsdk_allowed_models.py	1970-01-01 08:00:00
-+++ claude-subscription-directsdk/tests/test_directsdk_allowed_models.py	2026-12-11 03:19:35
-@@ -0,0 +1,76 @@
++++ claude-subscription-directsdk/tests/test_directsdk_allowed_models.py	2026-12-11 03:35:41
+@@ -0,0 +1,88 @@
 +"""`allowed_models` narrows the picker: the live list and the pinned fallback Hermes merges back in."""
 +import json
 +
@@ -207,9 +207,21 @@ diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/tests/test_directsdk_allowe
 +    rows = merge_profile_catalog(PLUGIN_NAME, profile, live)
 +    assert set(rows) == ROUTES
 +    assert set(merge_profile_catalog(PLUGIN_NAME, profile, None)) == ROUTES
++
++
++def test_live_picker_lists_only_allowed_models(profile, tmp_path):
++    """The account's own picker is narrowed too, not only the pinned fallback Hermes merges back in."""
++    from test_directsdk_setup import PINNED_PICKER, PRO, _cli
++    command, env = _cli(tmp_path, {**PRO, "models": PINNED_PICKER})
++    full = [row["id"] for row in profile.discover_models(command=command, env=env)]
++    assert set(full) - ROUTES, "the fake picker offers models outside the setting"
++    _set_allowed(ALLOWED)
++    narrowed = [row["id"] for row in profile.discover_models(command=command, env=env)]
++    assert set(narrowed) == ROUTES
++    assert narrowed == [route for route in full if route in ROUTES], "picker order is kept"
 diff -ruN -x __pycache__ -x .pytest_cache orig-0.5.2/tests/test_directsdk_models.py claude-subscription-directsdk/tests/test_directsdk_models.py
---- orig-0.5.2/tests/test_directsdk_models.py	2026-12-11 03:19:20
-+++ claude-subscription-directsdk/tests/test_directsdk_models.py	2026-12-11 03:19:20
+--- orig-0.5.2/tests/test_directsdk_models.py	2026-12-11 03:35:21
++++ claude-subscription-directsdk/tests/test_directsdk_models.py	2026-12-11 03:21:04
 @@ -29,7 +29,7 @@
  def test_catalog_windows_match_explicit_native_routes(profile):
      from agent.model_metadata import get_model_context_length
