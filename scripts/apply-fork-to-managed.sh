@@ -1,176 +1,116 @@
 #!/usr/bin/env bash
-# Apply the active fork snapshot onto the MANAGED runtime
-# (~/.hermes/hermes-agent) after `hermes update`.
+# Apply the sleek-ui status rule onto the MANAGED runtime
+# (~/.hermes/hermes-agent) after `hermes update`, then build the TUI.
 #
-# Workflow this enables:
-#   1. hermes update          # managed checkout -> upstream (clean)
-#   2. bash <this script>     # applies the active snapshot on top of it
-#   3. (script runs uv sync + TUI check)   # managed venv + TUI ready
+#   1. hermes update          # managed checkout -> upstream; the update stashes the patch
+#   2. bash <this script>     # applies the sleek-ui patch that fits, builds ui-tui
 #
-# Design:
-#   - `fork-local-v202683.patch` remains an immutable historical backup only.
-#   - The active surface is ONE consolidated snapshot
-#     `patches/managed-current-20260814.patch` (regenerated from the managed
-#     tree after each update cycle; 2026-08-14 = the v2026.8.13 port that
-#     dropped speculative-compression, sessionExit, and re-homed water/TPS on
-#     the segment-based StatusRule). Focused per-feature patches from earlier
-#     rounds were absorbed into it (patches/absorbed-20260814/).
-#   - Guard: the managed checkout must be clean. A half-updated managed
-#     runtime must be refreshed with `hermes update` first.
+# The patch is picked by fit, not by name. Each `patches/sleek-ui-v*.patch` is a
+# port to one upstream release, so exactly one applies to a given managed HEAD.
+# When none applies, upstream moved: the script stops before any change and the
+# newest patch must be ported first. It never applies a patch partly and never
+# builds a tree it could not patch.
+#
+# The directsdk plugin patch is not handled here: it lives in the plugin
+# directories under ~/.hermes, which `hermes update` does not touch (README).
 #
 # Options:
-#   --check     dry run: print what would be applied, change nothing.
+#   --check     dry run: say which patch fits, change nothing.
 #   --help
 
 set -euo pipefail
 
 FORK="$(cd "$(dirname "$0")/.." && pwd)"
 MANAGED="${HERMES_MANAGED:-$HOME/.hermes/hermes-agent}"
+TOOLS="${HERMES_TOOLS:-$HOME/.hermes/tools}"
 MODE="${1:-apply}"
+
+case "$MODE" in
+  apply|--check) ;;
+  --help|-h) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "unknown option: $MODE (use --check or --help)" >&2; exit 2 ;;
+esac
 
 if [[ ! -d "$MANAGED/.git" ]]; then
   echo "managed runtime not found at $MANAGED (set HERMES_MANAGED to override)" >&2
   exit 1
 fi
 
-# ---- managed guard -------------------------------------------------------------
-# Idempotent re-run: a tree whose dirty content is EXACTLY the active snapshot
-# (reverse-applies cleanly) is already carrying the surface — not a half-update.
+shopt -s nullglob
+PATCHES=("$FORK"/patches/sleek-ui-v*.patch)
+shopt -u nullglob
+if [[ ${#PATCHES[@]} -eq 0 ]]; then
+  echo "no patches/sleek-ui-v*.patch in $FORK" >&2
+  exit 1
+fi
+
 cd "$MANAGED"
 MANAGED_HEAD="$(git rev-parse --short HEAD)"
-ACTIVE_SNAPSHOT="$(ls "$FORK"/patches/managed-current-*.patch 2>/dev/null | head -1)"
+
+# ---- already applied -----------------------------------------------------------
+# A dirty tree is fine only when its changes are exactly one sleek-ui patch
+# (it reverse-applies cleanly). Anything else is a half-update or a foreign edit.
 if [[ -n "$(git status --porcelain)" ]]; then
-  if [[ -n "$ACTIVE_SNAPSHOT" ]] && git apply --reverse --check --whitespace=nowarn "$ACTIVE_SNAPSHOT" 2>/dev/null; then
-    echo "managed HEAD $MANAGED_HEAD already carries the active snapshot — nothing to apply"
-    exit 0
-  fi
-  echo "managed tree is dirty and NOT the active snapshot — stash or discard first:" >&2
+  for P in "${PATCHES[@]}"; do
+    if git apply --reverse --check --whitespace=nowarn "$P" 2>/dev/null; then
+      echo "managed HEAD $MANAGED_HEAD already carries $(basename "$P") — nothing to apply"
+      exit 0
+    fi
+  done
+  echo "managed tree is dirty and carries no sleek-ui patch — stash or discard first:" >&2
   git status --porcelain | head -5 >&2
   exit 1
 fi
-echo "managed HEAD $MANAGED_HEAD is clean; legacy fork history is inactive"
 
-shopt -s nullglob
-BASE_PATCHES=("$FORK"/patches/managed-current-*.patch)
-shopt -u nullglob
-if [[ ${#BASE_PATCHES[@]} -ne 1 ]]; then
-  echo "expected exactly one consolidated snapshot under patches/managed-current-*.patch" >&2
+# ---- pick the patch that fits --------------------------------------------------
+FITS=()
+for P in "${PATCHES[@]}"; do
+  if git apply --check --whitespace=nowarn "$P" 2>/dev/null; then
+    FITS+=("$P")
+  fi
+done
+if [[ ${#FITS[@]} -eq 0 ]]; then
+  echo "ERROR: no sleek-ui patch applies to managed HEAD $MANAGED_HEAD (upstream drift)." >&2
+  echo "Tried: $(printf '%s ' "${PATCHES[@]##*/}")" >&2
+  echo "Nothing changed. Port the newest patch to this revision, save it as a new sleek-ui-v*.patch, then run again." >&2
   exit 1
 fi
-ACTIVE_PATCHES=("${BASE_PATCHES[0]}")
-
-# ---- surface contract ----------------------------------------------------------
-# One marker per ported feature, validated on the candidate clone (--check) and
-# on the live tree AFTER apply. The consolidated snapshot regenerated from a
-# verified tree carries these; a half-ported snapshot fails the gate.
-REQUIRED_SURFACE=(
-  "ui-tui/src/components/appChrome.tsx:waterFrameStep"
-  "ui-tui/src/components/appChrome.tsx:waterCellCount"
-  "ui-tui/src/components/appChrome.tsx:TpsMeter"
-  "ui-tui/src/components/appChrome.tsx:STATUS_METRIC_GRAY"
-  "ui-tui/src/app/tpsStore.ts:feedTpsChars"
-  "ui-tui/src/app/wavePulseStore.ts:pulseWave"
-  "ui-tui/src/app/createGatewayEventHandler.ts:resetLiveBackgroundProbe"
-  "ui-tui/src/app/createGatewayEventHandler.ts:feedTpsChars"
-  "ui-tui/src/lib/sessionExit.ts:flushExitSessionId"
-  "ui-tui/src/app/useMainApp.ts:rememberExitSessionId"
-  "ui-tui/src/app/useMainApp.ts:ui.info?.stored_session_id"
-  "ui-tui/src/app/useSessionLifecycle.ts:stored_session_id: r.stored_session_id"
-  "ui-tui/src/__tests__/appChromeStatusRule.test.tsx:no leading border dash"
-  "ui-tui/src/__tests__/appChromeStatusRule.test.tsx:without a leading separator"
-  "ui-tui/src/__tests__/appChromeStatusRule.test.tsx:instead of fabricating 0"
-  "ui-tui/src/__tests__/sessionExit.test.ts:rememberExitSessionId"
-  "ui-tui/src/entry.tsx:flushExitSessionId"
-  "tui_gateway/server.py:context_max is factual"
-  "tui_gateway/server.py:_tui_resumed_window_estimate"
-  "tools/runtime_budget.py:runtime_advice"
-  "agent/prompt_builder.py:INTERACTIVE_EXECUTION_BUDGET_GUIDANCE"
-  "tui_gateway/server.py:Never fall back to the lifetime session total"
-  "tui_gateway/methods_session.py:estimated_total"
-  "hermes_cli/terminal_bg_probe.py:HERMES_TUI_BACKGROUND"
-)
-
-validate_candidate_patch_stack() {
-  local candidate
-  candidate="$(mktemp -d "${TMPDIR:-/tmp}/hermes-patch-contract.XXXXXX")"
-
-  if ! (
-    git clone --quiet --shared "$MANAGED" "$candidate"
-    for delta in "${ACTIVE_PATCHES[@]}"; do
-      if git -C "$candidate" apply --check --whitespace=nowarn "$delta" 2>/dev/null; then
-        git -C "$candidate" apply --whitespace=nowarn "$delta"
-        echo "would apply: $(basename "$delta")"
-      elif git -C "$candidate" apply --reverse --check --whitespace=nowarn "$delta" 2>/dev/null; then
-        echo "already applied: $(basename "$delta")"
-      else
-        echo "incompatible: $(basename "$delta") (upstream drift)" >&2
-        exit 1
-      fi
-    done
-    for CHECK in "${REQUIRED_SURFACE[@]}"; do
-      FILE="${CHECK%%:*}"
-      MARKER="${CHECK#*:}"
-      if ! grep -Fq "$MARKER" "$candidate/$FILE"; then
-        echo "candidate patch stack lacks $FILE marker $MARKER" >&2
-        exit 1
-      fi
-    done
-  ); then
-    rm -rf "$candidate"
-    echo "ERROR: candidate patch stack fails validation" >&2
-    return 1
-  fi
-
-  rm -rf "$candidate"
-  echo "candidate patch stack: OK"
-}
+if [[ ${#FITS[@]} -gt 1 ]]; then
+  echo "ERROR: more than one sleek-ui patch applies to managed HEAD $MANAGED_HEAD: $(printf '%s ' "${FITS[@]##*/}")" >&2
+  echo "Nothing changed. Keep one patch per upstream release." >&2
+  exit 1
+fi
+ACTIVE="${FITS[0]}"
 
 if [[ "$MODE" == "--check" ]]; then
-  echo "--- active fork snapshot (check mode) ---"
-  validate_candidate_patch_stack
+  echo "would apply: $(basename "$ACTIVE") on managed HEAD $MANAGED_HEAD"
   exit 0
 fi
 
-APPLY_FAILED=0
-for DELTA in "${ACTIVE_PATCHES[@]}"
-do
-  [[ -e "$DELTA" ]] || continue
-  if git apply --check --whitespace=nowarn "$DELTA" 2>/dev/null; then
-    git apply --whitespace=nowarn "$DELTA"
-    echo "applied delta: $(basename "$DELTA") ✓"
-  elif git apply --reverse --check --whitespace=nowarn "$DELTA" 2>/dev/null; then
-    echo "delta already applied: $(basename "$DELTA") ✓"
-  else
-    echo "ERROR: delta $(basename "$DELTA") is incompatible with managed HEAD $MANAGED_HEAD" >&2
-    APPLY_FAILED=1
-  fi
-done
+git apply --whitespace=nowarn "$ACTIVE"
+echo "applied: $(basename "$ACTIVE") on managed HEAD $MANAGED_HEAD"
 
-if (( APPLY_FAILED != 0 )); then
-  echo "No build performed. Port the consolidated snapshot to this upstream revision first." >&2
+# ---- build the TUI -------------------------------------------------------------
+# Hermes rebuilds the TUI on launch when the source changed; building here makes
+# a broken patch fail now instead of at the next `hermes`.
+for D in "$TOOLS"/node-*/bin "$TOOLS"/pnpm-*; do
+  [[ -d "$D" ]] && PATH="$D:$PATH"
+done
+export PATH
+if ! command -v pnpm >/dev/null; then
+  echo "ERROR: pnpm not found under $TOOLS or on PATH; the patch is applied but the TUI is not built" >&2
+  exit 1
+fi
+BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/sleek-ui-build.XXXXXX")"
+if ! (cd "$MANAGED/ui-tui" && pnpm run build) >"$BUILD_LOG" 2>&1; then
+  tail -20 "$BUILD_LOG" >&2
+  echo "ERROR: TUI build failed with $(basename "$ACTIVE") applied (full log: $BUILD_LOG)" >&2
+  exit 1
+fi
+rm -f "$BUILD_LOG"
+if [[ ! -s "$MANAGED/ui-tui/dist/entry.js" ]]; then
+  echo "ERROR: TUI build left no ui-tui/dist/entry.js" >&2
   exit 1
 fi
 
-# Re-check markers on the live tree (the candidate clone above may be stale).
-for CHECK in "${REQUIRED_SURFACE[@]}"; do
-  FILE="${CHECK%%:*}"
-  MARKER="${CHECK#*:}"
-  if ! grep -Fq "$MARKER" "$FILE"; then
-    echo "ERROR: patch surface incomplete after apply: $FILE lacks $MARKER" >&2
-    exit 1
-  fi
-done
-git status --porcelain | awk '{print "  "$1" "$2}' | head -15
-
-# ---- refresh managed venv ------------------------------------------------------
-echo "--- uv sync (managed venv) ---"
-(cd "$MANAGED" && uv sync 2>&1 | tail -3)
-
-cat <<EOF
-
-Done. Managed runtime carries the active fork surface:
-  managed:  $MANAGED
-  version:  $("$MANAGED/venv/bin/hermes" --version 2>/dev/null | head -1 || echo '(re-check)')
-Run it with:  $MANAGED/venv/bin/hermes
-# NOTE: the next "hermes update" wipes compatible deltas — re-run this script after.
-EOF
+echo "Done. TUI built with $(basename "$ACTIVE"). The next \`hermes update\` stashes it: run this script again after it."
