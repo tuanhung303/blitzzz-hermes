@@ -42,11 +42,16 @@ is a port to one upstream release, and the script picks the one that applies
 to the managed HEAD, so a new port needs only its patch file. It then builds
 `ui-tui` with Node and pnpm from `~/.hermes/tools`.
 
-- A tree that already carries a sleek-ui patch: the script says so and exits 0.
-- No patch fits (upstream moved) or the tree has other changes: the script
-  exits 1 before any change. Port the newest patch to the new release, save it
-  as a new `sleek-ui-v*.patch`, and run the script again.
-- A failed TUI build exits 1 and prints the end of the build log.
+- A tree that is exactly upstream plus one sleek-ui patch: the script says so,
+  applies nothing, builds the TUI and exits 0 (`--check` only says so).
+- No patch fits (upstream moved): the script exits 1 before any change. Port
+  the newest patch to the new release, save it as a new `sleek-ui-v*.patch`,
+  and run the script again.
+- The tree has any other change, with or without the patch: the script exits 1
+  before any change and names the paths. Stash or discard them, then run again.
+- A failed TUI build, or no pnpm, exits 1 with the patch applied; a failed
+  build prints the end of its log. Fix the cause and run the script again: it
+  builds without patching a second time.
 
 The rows above for the exit-session scripts and the 2026-08 patches describe
 the retired consolidated snapshot; those patch files are under
